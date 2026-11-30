@@ -1,11 +1,12 @@
-const CACHE_NAME = 'submission-hub-cache-v1';
+const CACHE_NAME = 'submission-hub-cache-v2';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css',
+  './style.css',
   './app.js',
   './manifest.json',
-  './icon.svg',
+  './icon-192.png',
+  './icon-512.png',
   'https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js'
 ];
 
@@ -27,7 +28,7 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     caches.match(event.request).then((cached) => {
       return cached || fetch(event.request).then((response) => {
-        if (response && response.status === 200) {
+        if (response && (response.status === 200 || response.type === 'opaque') && event.request.method === 'GET') {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
         }
