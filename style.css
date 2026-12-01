@@ -350,11 +350,12 @@ button, .file-btn {
 .modal-top {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .title-input {
   flex: 1;
+  min-width: 0;
   background: var(--surface-2);
   border: 1px solid var(--border);
   color: var(--text);
@@ -372,11 +373,96 @@ button, .file-btn {
 .close-btn {
   width: 40px;
   height: 40px;
+  flex-shrink: 0;
   border-radius: 12px;
   background: var(--surface-2);
   border: 1px solid var(--border);
   color: var(--text);
   font-size: 16px;
+}
+
+.fullscreen-btn {
+  font-size: 17px;
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.45);
+}
+
+.fullscreen-btn.active {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: var(--primary);
+}
+
+/* ===== FULL-SCREEN LONG SCREENSHOT MODE =====
+   Unlocks native document scrolling so Android / Chrome scrolling screenshot
+   captures the entire expanded table from row 1 to the bottom! */
+body.fullscreen-ss-active {
+  overflow: auto;
+  padding-bottom: 0;
+  background: var(--surface);
+}
+
+body.fullscreen-ss-active .app-header,
+body.fullscreen-ss-active .container,
+body.fullscreen-ss-active .fab {
+  display: none !important;
+}
+
+.modal.fullscreen-mode {
+  position: static;
+  inset: auto;
+  display: block;
+  padding: 0;
+  min-height: 100vh;
+  background: var(--surface);
+}
+
+.modal.fullscreen-mode .modal-backdrop {
+  display: none;
+}
+
+.modal.fullscreen-mode .entry-modal-card {
+  max-width: 100%;
+  width: 100%;
+  max-height: none;
+  min-height: 100vh;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 14px 12px 24px;
+}
+
+.modal.fullscreen-mode .entry-box,
+.modal.fullscreen-mode #entryModalFooter,
+.modal.fullscreen-mode .action-col {
+  display: none !important;
+}
+
+.modal.fullscreen-mode .title-input {
+  background: transparent;
+  border-color: transparent;
+  padding-left: 2px;
+  font-size: 18px;
+}
+
+.modal.fullscreen-mode .entry-table-wrap {
+  max-height: none;
+  overflow-y: visible;
+  overflow-x: auto;
+}
+
+.modal.fullscreen-mode .data-table {
+  min-width: 100%;
+  font-size: 12.5px;
+}
+
+.modal.fullscreen-mode .data-table th {
+  position: static;
+  padding: 8px 7px;
+}
+
+.modal.fullscreen-mode .data-table td {
+  padding: 8px 7px;
 }
 
 /* ===== DUAL ID / NAME ENTRY BOX ===== */

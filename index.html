@@ -11,7 +11,6 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
   <link rel="apple-touch-icon" href="./icon-512.png" />
   <link rel="stylesheet" href="./style.css" />
-  <!-- SheetJS for Excel (.xlsx/.xls/.csv) Roster Import & Submission Export -->
   <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
 </head>
 <body>
@@ -94,14 +93,15 @@
   <!-- MODAL: ASSIGNMENT DATA ENTRY -->
   <div id="entryModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-backdrop" id="entryModalBackdrop"></div>
-    <div class="modal-card entry-modal-card">
+    <div class="modal-card entry-modal-card" id="entryModalCard">
       <div class="modal-top">
         <input type="text" id="entryNoteTitle" class="title-input" placeholder="Assignment Title (e.g., Victorian Poetry)" />
+        <button id="toggleFullScreenBtn" class="close-btn fullscreen-btn" title="Toggle Full-Screen Scroll View (Long Screenshot Mode)" aria-label="Toggle Full Screen">⛶</button>
         <button id="closeEntryModalBtn" class="close-btn" aria-label="Close">✕</button>
       </div>
 
-      <!-- Dual ID + Name Entry Section -->
-      <div class="entry-box">
+      <!-- Dual ID + Name Entry Section (Hidden in Full-Screen Long SS Mode) -->
+      <div class="entry-box" id="entryInputSection">
         <label for="entryInput" class="entry-label">Add Entry (Student ID or Name)</label>
         <div class="entry-input-row">
           <div class="autocomplete-wrap">
@@ -131,7 +131,7 @@
       </div>
 
       <!-- Submissions Table -->
-      <div class="table-wrap entry-table-wrap">
+      <div class="table-wrap entry-table-wrap" id="entryTableWrap">
         <table class="data-table submission-table">
           <thead>
             <tr>
@@ -140,7 +140,7 @@
               <th>NAME</th>
               <th>SUBMITTED DATE</th>
               <th>TIME</th>
-              <th style="width: 42px;"></th>
+              <th class="action-col" style="width: 42px;"></th>
             </tr>
           </thead>
           <tbody id="submissionTableBody"></tbody>
@@ -148,7 +148,7 @@
       </div>
 
       <!-- Modal Footer -->
-      <div class="modal-footer">
+      <div class="modal-footer" id="entryModalFooter">
         <button id="deleteNoteBtn" class="btn-danger-soft">Delete Note</button>
         <button id="doneEntryModalBtn" class="btn-primary">Done</button>
       </div>

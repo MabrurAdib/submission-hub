@@ -1,715 +1,778 @@
-// ==========================================
-// Submission Hub - Offline-First PWA Logic
-// ==========================================
+const STORAGE_KEY = 'submission_hub_data';
 
-const STORAGE_KEYS = {
-  STUDENTS: 'subhub_students_v1',
-  RECORDS: 'subhub_records_v1',
-  THEME: 'subhub_theme_v1'
-};
+const DEFAULT_STUDENTS = [];
 
-// App State
-let students = []; // [{ id: 'N243091', name: 'Student Name' }]
-let records = [];  // [{ id, title, createdAt, sortMode: 'entry'|'serial', entries: [{ studentId, date, time, addedIndex }] }]
-let activeRecordId = null;
+let state = loadState();
+let activeAssignmentId = null;
+let sortById = false;
+let isFullScreen = false;
+let selectedMatchStudent = null;
+let ignorePopCount = 0;
 
-// ==========================================
-// Helpers: Batch Detection & BD Time Formatting
-// ==========================================
-function normalizeId(raw) {
-  return String(raw || '').trim().toUpperCase();
+function loadState() {
+  try {
+    // 1. Check permanent key first
+    const primaryRaw = localStorage.getItem(STORAGE_KEY);
+    if (primaryRaw) {
+      const parsed = JSON.parse(primaryRaw);
+      if (parsed && (Array.isArray(parsed.students) || Array.isArray(parsed.assignments))) {
+        return {
+          students: Array.isArray(parsed.students) ? parsed.students : [],
+          assignments: Array.isArray(parsed.assignments) ? parsed.assignments : []
+        };
+      }
+    }
+
+    // 2. Auto-migrate from any older/legacy localStorage keys so updates never wipe user data
+    const knownLegacyKeys = ['submission_hub_state_v2', 'submission_hub_state_v1', 'submissionHubData', 'submission_hub'];
+    const allKeys = [...new Set([...knownLegacyKeys, ...Object.keys(localStorage)])];
+
+    for (const key of allKeys) {
+      if (key === STORAGE_KEY) continue;
+      const val = localStorage.getItem(key);
+      if (!val || !val.trim().startsWith('{')) continue;
+      try {
+        const candidate = JSON.parse(val);
+        if (
+          candidate &&
+          typeof candidate === 'object' &&
+          (Array.isArray(candidate.assignments) || Array.isArray(candidate.students))
+        ) {
+          const migrated = {
+            students: Array.isArray(candidate.students) ? candidate.students : [],
+            assignments: Array.isArray(candidate.assignments) ? candidate.assignments : []
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
+          return migrated;
+        }
+      } catch (innerErr) {}
+    }
+  } catch (e) {}
+
+  return {
+    students: structuredClone(DEFAULT_STUDENTS),
+    assignments: []
+  };
 }
 
-function getBatchLabel(studentId) {
-  const clean = normalizeId(studentId);
-  return clean.startsWith('N2430') ? 'ELL-48' : 'Others';
+function saveState() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (e) {
+    showToast('Storage full! Export a JSON backup.');
+  }
 }
 
-function getBangladeshDateTime() {
-  const now = new Date();
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
 
-  // dd/mm/yyyy in Asia/Dhaka
-  const dateParts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Dhaka',
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric'
-  }).formatToParts(now);
+function classifyBatch(studentId, explicitBatch = '') {
+  const cleanBatch = (explicitBatch || '').trim();
+  if (cleanBatch) return cleanBatch;
+  const cleanId = (studentId || '').trim().toUpperCase();
+  return cleanId.startsWith('N243') ? 'ELL-48' : 'Others';
+}
 
-  const day = dateParts.find(p => p.type === 'day')?.value || '01';
-  const month = dateParts.find(p => p.type === 'month')?.value || '01';
-  const year = dateParts.find(p => p.type === 'year')?.value || '2026';
-  const formattedDate = `${day}/${month}/${year}`;
+function formatDateNow() {
+  const d = new Date();
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
 
-  // 12-hour format BD time
-  const formattedTime = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Dhaka',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true
-  }).format(now);
-
-  return { date: formattedDate, time: formattedTime };
+function formatTimeNow() {
+  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 function showToast(msg) {
-  const toast = document.getElementById('toast');
-  toast.textContent = msg;
-  toast.classList.remove('hidden');
-  clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(() => toast.classList.add('hidden'), 2600);
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => t.classList.add('hidden'), 2400);
 }
-
-// ==========================================
-// Persistence (LocalStorage)
-// ==========================================
-function loadState() {
-  try {
-    students = JSON.parse(localStorage.getItem(STORAGE_KEYS.STUDENTS)) || [];
-    records = JSON.parse(localStorage.getItem(STORAGE_KEYS.RECORDS)) || [];
-  } catch (e) {
-    students = [];
-    records = [];
-  }
-
-  const savedTheme = localStorage.getItem(STORAGE_KEYS.THEME);
-  if (savedTheme === 'dark') {
-    document.body.classList.add('dark');
-  }
-}
-
-function saveStudents() {
-  localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(students));
-  renderStudents();
-}
-
-function saveRecords() {
-  localStorage.setItem(STORAGE_KEYS.RECORDS, JSON.stringify(records));
-  renderRecordsGrid();
-}
-
-// ==========================================
-// Tab Navigation & Theme
-// ==========================================
-document.querySelectorAll('.tab-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.tab-btn').forEach(b => {
-      b.classList.remove('active');
-      b.setAttribute('aria-selected', 'false');
-    });
-    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-
-    btn.classList.add('active');
-    btn.setAttribute('aria-selected', 'true');
-    document.getElementById(btn.dataset.tab).classList.add('active');
-  });
-});
-
-document.getElementById('themeToggleBtn').addEventListener('click', () => {
-  document.body.classList.toggle('dark');
-  localStorage.setItem(STORAGE_KEYS.THEME, document.body.classList.contains('dark') ? 'dark' : 'light');
-});
-
-// ==========================================
-// SECTION 1: Assignment Notes Grid
-// ==========================================
-function renderRecordsGrid() {
-  const grid = document.getElementById('recordsGrid');
-  const empty = document.getElementById('recordsEmpty');
-  const badge = document.getElementById('recordsBadge');
-  const query = document.getElementById('recordSearchInput').value.trim().toLowerCase();
-
-  badge.textContent = records.length;
-
-  const filtered = records.filter(rec => {
-    if (!query) return true;
-    const inTitle = rec.title.toLowerCase().includes(query);
-    const inEntries = rec.entries.some(e => e.studentId.toLowerCase().includes(query));
-    return inTitle || inEntries;
-  });
-
-  if (filtered.length === 0) {
-    grid.innerHTML = '';
-    empty.classList.remove('hidden');
-    return;
-  }
-
-  empty.classList.add('hidden');
-  grid.innerHTML = filtered.map(rec => {
-    const previewChips = rec.entries.slice(0, 4).map(e => `<span class="mini-pill">${escapeHtml(e.studentId)}</span>`).join('');
-    const moreChip = rec.entries.length > 4 ? `<span class="mini-pill">+${rec.entries.length - 4} more</span>` : '';
-
-    return `
-      <article class="note-card" data-record-id="${rec.id}">
-        <div>
-          <h3 class="note-card-title">${escapeHtml(rec.title || 'Untitled Assignment')}</h3>
-          <div class="note-card-meta">Created: ${escapeHtml(rec.createdAt)}</div>
-        </div>
-        <div class="note-card-preview">
-          ${previewChips || '<span class="mini-pill">No entries yet</span>'}
-          ${moreChip}
-        </div>
-        <div class="note-card-footer">
-          <span class="note-card-meta">Sort: ${rec.sortMode === 'serial' ? 'Serial ID' : 'Entry Order'}</span>
-          <span class="count-badge">Submitted: ${rec.entries.length}</span>
-        </div>
-      </article>
-    `;
-  }).join('');
-
-  grid.querySelectorAll('.note-card').forEach(card => {
-    card.addEventListener('click', () => openRecordModal(card.dataset.recordId));
-  });
-}
-
-document.getElementById('recordSearchInput').addEventListener('input', renderRecordsGrid);
-
-// FAB -> Create New Assignment Record Note
-document.getElementById('fabNewRecord').addEventListener('click', () => {
-  const { date } = getBangladeshDateTime();
-  const newRec = {
-    id: 'rec_' + Date.now(),
-    title: `Assignment #${records.length + 1}`,
-    createdAt: date,
-    sortMode: 'entry', // 'entry' | 'serial'
-    entries: []
-  };
-  records.unshift(newRec);
-  saveRecords();
-  openRecordModal(newRec.id, true);
-});
-
-// ==========================================
-// Assignment Record Workspace Modal
-// ==========================================
-function openRecordModal(recordId, isBrandNew = false) {
-  activeRecordId = recordId;
-  const rec = records.find(r => r.id === recordId);
-  if (!rec) return;
-
-  const titleInput = document.getElementById('recordTitleInput');
-  const idInput = document.getElementById('entryIdInput');
-
-  titleInput.value = rec.title;
-  idInput.value = '';
-  resetLookupPreview();
-  renderRecordEntries();
-
-  document.getElementById('recordModal').classList.remove('hidden');
-
-  if (isBrandNew) {
-    titleInput.focus();
-    titleInput.select();
-  } else {
-    idInput.focus();
-  }
-}
-
-function closeRecordModal() {
-  activeRecordId = null;
-  document.getElementById('recordModal').classList.add('hidden');
-  renderRecordsGrid();
-}
-
-document.getElementById('closeRecordModalBtn').addEventListener('click', closeRecordModal);
-document.getElementById('doneRecordBtn').addEventListener('click', closeRecordModal);
-
-document.getElementById('recordTitleInput').addEventListener('input', (e) => {
-  const rec = records.find(r => r.id === activeRecordId);
-  if (!rec) return;
-  rec.title = e.target.value;
-  saveRecords();
-});
-
-document.getElementById('deleteRecordBtn').addEventListener('click', () => {
-  if (!activeRecordId) return;
-  if (!confirm('Delete this entire assignment record?')) return;
-  records = records.filter(r => r.id !== activeRecordId);
-  saveRecords();
-  closeRecordModal();
-  showToast('Assignment record deleted');
-});
-
-// Live ID Matching against Local Student Database
-const entryIdInput = document.getElementById('entryIdInput');
-const confirmAddEntryBtn = document.getElementById('confirmAddEntryBtn');
-const lookupPreview = document.getElementById('lookupPreview');
-
-function resetLookupPreview() {
-  lookupPreview.className = 'lookup-preview neutral';
-  lookupPreview.textContent = 'Type a Student ID to match with local database...';
-  confirmAddEntryBtn.disabled = true;
-}
-
-entryIdInput.addEventListener('input', () => {
-  const typedId = normalizeId(entryIdInput.value);
-  const rec = records.find(r => r.id === activeRecordId);
-
-  if (!typedId) {
-    resetLookupPreview();
-    return;
-  }
-
-  const matchedStudent = students.find(s => normalizeId(s.id) === typedId);
-  const alreadySubmitted = rec && rec.entries.some(e => normalizeId(e.studentId) === typedId);
-
-  if (!matchedStudent) {
-    lookupPreview.className = 'lookup-preview unmatched';
-    lookupPreview.innerHTML = `ID <strong>${escapeHtml(typedId)}</strong> not found in Student Database.`;
-    confirmAddEntryBtn.disabled = true;
-    return;
-  }
-
-  const batch = getBatchLabel(matchedStudent.id);
-  if (alreadySubmitted) {
-    lookupPreview.className = 'lookup-preview duplicate';
-    lookupPreview.innerHTML = `⚠ Already added: <strong>${escapeHtml(matchedStudent.name)}</strong> (${batch})`;
-    confirmAddEntryBtn.disabled = true;
-    return;
-  }
-
-  lookupPreview.className = 'lookup-preview matched';
-  lookupPreview.innerHTML = `✓ Match: <strong>${escapeHtml(matchedStudent.name)}</strong> <span class="batch-tag ${batch === 'ELL-48' ? 'batch-ell48' : 'batch-others'}">${batch}</span>`;
-  confirmAddEntryBtn.disabled = false;
-});
-
-entryIdInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !confirmAddEntryBtn.disabled) {
-    e.preventDefault();
-    addMatchedEntry();
-  }
-});
-
-confirmAddEntryBtn.addEventListener('click', addMatchedEntry);
-
-function addMatchedEntry() {
-  const rec = records.find(r => r.id === activeRecordId);
-  if (!rec) return;
-
-  const typedId = normalizeId(entryIdInput.value);
-  const matchedStudent = students.find(s => normalizeId(s.id) === typedId);
-  if (!matchedStudent) return;
-
-  if (rec.entries.some(e => normalizeId(e.studentId) === typedId)) {
-    showToast('Student already recorded in this assignment');
-    return;
-  }
-
-  const { date, time } = getBangladeshDateTime();
-  rec.entries.push({
-    studentId: matchedStudent.id,
-    date,
-    time,
-    addedOrder: Date.now()
-  });
-
-  saveRecords();
-  renderRecordEntries();
-
-  entryIdInput.value = '';
-  resetLookupPreview();
-  entryIdInput.focus();
-  showToast(`Added ${matchedStudent.name}`);
-}
-
-// Toggle Sort Order: Entry Order vs Serial ID Order
-document.getElementById('toggleSortBtn').addEventListener('click', () => {
-  const rec = records.find(r => r.id === activeRecordId);
-  if (!rec) return;
-  rec.sortMode = rec.sortMode === 'entry' ? 'serial' : 'entry';
-  saveRecords();
-  renderRecordEntries();
-});
-
-function getSortedEntries(rec) {
-  const list = [...rec.entries];
-  if (rec.sortMode === 'serial') {
-    list.sort((a, b) => a.studentId.localeCompare(b.studentId, undefined, { numeric: true }));
-  }
-  return list;
-}
-
-function renderRecordEntries() {
-  const rec = records.find(r => r.id === activeRecordId);
-  if (!rec) return;
-
-  const tbody = document.getElementById('entriesTableBody');
-  const empty = document.getElementById('entriesEmpty');
-  const totalEl = document.getElementById('modalTotalCount');
-  const sortLabel = document.getElementById('sortModeLabel');
-
-  totalEl.textContent = rec.entries.length;
-  sortLabel.textContent = rec.sortMode === 'serial' ? 'Serial ID (A→Z)' : 'Entry Order';
-
-  if (rec.entries.length === 0) {
-    tbody.innerHTML = '';
-    empty.classList.remove('hidden');
-    return;
-  }
-
-  empty.classList.add('hidden');
-  const sorted = getSortedEntries(rec);
-
-  tbody.innerHTML = sorted.map((entry, idx) => {
-    const stu = students.find(s => normalizeId(s.id) === normalizeId(entry.studentId));
-    const displayName = stu ? stu.name : '(Removed from DB)';
-    const batch = getBatchLabel(entry.studentId);
-
-    return `
-      <tr>
-        <td><strong>${idx + 1}</strong></td>
-        <td>
-          <div style="font-family: monospace; font-weight: 700;">${escapeHtml(entry.studentId)}</div>
-          <span class="batch-tag ${batch === 'ELL-48' ? 'batch-ell48' : 'batch-others'}">${batch}</span>
-        </td>
-        <td>${escapeHtml(displayName)}</td>
-        <td>${escapeHtml(entry.date)}</td>
-        <td>${escapeHtml(entry.time)}</td>
-        <td style="text-align: right;">
-          <button class="mini-icon-btn del" data-remove-id="${escapeHtml(entry.studentId)}" title="Remove Entry">✕</button>
-        </td>
-      </tr>
-    `;
-  }).join('');
-
-  tbody.querySelectorAll('[data-remove-id]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const targetId = btn.dataset.removeId;
-      rec.entries = rec.entries.filter(e => normalizeId(e.studentId) !== normalizeId(targetId));
-      saveRecords();
-      renderRecordEntries();
-      showToast(`Removed ${targetId}`);
-    });
-  });
-}
-
-// Export Individual Assignment to Excel
-document.getElementById('exportRecordBtn').addEventListener('click', () => {
-  const rec = records.find(r => r.id === activeRecordId);
-  if (!rec || rec.entries.length === 0) {
-    showToast('No entries to export');
-    return;
-  }
-  if (typeof XLSX === 'undefined') {
-    showToast('Excel library unavailable offline');
-    return;
-  }
-
-  const sorted = getSortedEntries(rec);
-  const rows = sorted.map((entry, idx) => {
-    const stu = students.find(s => normalizeId(s.id) === normalizeId(entry.studentId));
-    return {
-      'Sl No.': idx + 1,
-      'Student ID': entry.studentId,
-      'Batch': getBatchLabel(entry.studentId),
-      'Name': stu ? stu.name : 'Unknown',
-      'Submitted Date': entry.date,
-      'Time (BD)': entry.time
-    };
-  });
-
-  const ws = XLSX.utils.json_to_sheet(rows);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Submissions');
-  const safeFilename = (rec.title || 'Assignment_Submissions').replace(/[^a-z0-9_\-]/gi, '_') + '.xlsx';
-  XLSX.writeFile(wb, safeFilename);
-});
-
-// ==========================================
-// SECTION 2: Master Student Database
-// ==========================================
-function renderStudents() {
-  const tbody = document.getElementById('studentsTableBody');
-  const empty = document.getElementById('studentsEmpty');
-  const badge = document.getElementById('studentsBadge');
-  const summary = document.getElementById('studentCountSummary');
-
-  const query = document.getElementById('studentSearchInput').value.trim().toLowerCase();
-  const batchFilter = document.getElementById('batchFilterSelect').value;
-
-  badge.textContent = students.length;
-
-  const filtered = students.filter(stu => {
-    const batch = getBatchLabel(stu.id);
-    if (batchFilter !== 'ALL' && batch !== batchFilter) return false;
-    if (!query) return true;
-    return (
-      stu.id.toLowerCase().includes(query) ||
-      stu.name.toLowerCase().includes(query) ||
-      batch.toLowerCase().includes(query)
-    );
-  });
-
-  summary.textContent = `Showing ${filtered.length} of ${students.length} students`;
-
-  if (filtered.length === 0) {
-    tbody.innerHTML = '';
-    empty.classList.remove('hidden');
-    return;
-  }
-
-  empty.classList.add('hidden');
-  tbody.innerHTML = filtered.map((stu, idx) => {
-    const batch = getBatchLabel(stu.id);
-    return `
-      <tr>
-        <td>${idx + 1}</td>
-        <td style="font-family: monospace; font-weight: 700;">${escapeHtml(stu.id)}</td>
-        <td><span class="batch-tag ${batch === 'ELL-48' ? 'batch-ell48' : 'batch-others'}">${batch}</span></td>
-        <td>${escapeHtml(stu.name)}</td>
-        <td>
-          <div class="row-actions">
-            <button class="mini-icon-btn" data-edit-stu="${escapeHtml(stu.id)}" title="Edit">Edit</button>
-            <button class="mini-icon-btn del" data-del-stu="${escapeHtml(stu.id)}" title="Delete">✕</button>
-          </div>
-        </td>
-      </tr>
-    `;
-  }).join('');
-
-  tbody.querySelectorAll('[data-edit-stu]').forEach(btn => {
-    btn.addEventListener('click', () => openStudentModal(btn.dataset.editStu));
-  });
-
-  tbody.querySelectorAll('[data-del-stu]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const targetId = btn.dataset.delStu;
-      if (!confirm(`Remove student ${targetId} from database?`)) return;
-      students = students.filter(s => normalizeId(s.id) !== normalizeId(targetId));
-      saveStudents();
-      showToast(`Removed ${targetId}`);
-    });
-  });
-}
-
-document.getElementById('studentSearchInput').addEventListener('input', renderStudents);
-document.getElementById('batchFilterSelect').addEventListener('change', renderStudents);
-
-document.getElementById('clearAllStudentsBtn').addEventListener('click', () => {
-  if (students.length === 0) return;
-  if (!confirm('Clear the entire local student database?')) return;
-  students = [];
-  saveStudents();
-  showToast('Student database cleared');
-});
-
-// Excel Import (.xlsx, .xls, .csv)
-document.getElementById('excelFileInput').addEventListener('change', (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-
-  if (typeof XLSX === 'undefined') {
-    showToast('Excel parser not loaded yet. Connect once to cache offline.');
-    return;
-  }
-
-  const reader = new FileReader();
-  reader.onload = (evt) => {
-    try {
-      const data = new Uint8Array(evt.target.result);
-      const workbook = XLSX.read(data, { type: 'array' });
-      const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-      const rawRows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
-
-      let importedCount = 0;
-      let updatedCount = 0;
-
-      rawRows.forEach(row => {
-        // Match flexible column headers (Sl No., ID, Name)
-        const keys = Object.keys(row);
-        const idKey = keys.find(k => /^(student\s*)?id$/i.test(k.trim())) || keys[1];
-        const nameKey = keys.find(k => /^(student\s*)?name$/i.test(k.trim())) || keys[2];
-
-        const cleanId = normalizeId(row[idKey]);
-        const cleanName = String(row[nameKey] || '').trim();
-
-        if (!cleanId || !cleanName) return;
-
-        const existingIndex = students.findIndex(s => normalizeId(s.id) === cleanId);
-        if (existingIndex >= 0) {
-          students[existingIndex].name = cleanName;
-          updatedCount++;
-        } else {
-          students.push({ id: cleanId, name: cleanName });
-          importedCount++;
-        }
-      });
-
-      saveStudents();
-      showToast(`Imported ${importedCount} new, updated ${updatedCount}`);
-    } catch (err) {
-      console.error(err);
-      showToast('Failed to read Excel file');
-    } finally {
-      e.target.value = '';
-    }
-  };
-  reader.readAsArrayBuffer(file);
-});
-
-// Export Student Database to Excel
-document.getElementById('exportStudentsBtn').addEventListener('click', () => {
-  if (students.length === 0) {
-    showToast('Student database is empty');
-    return;
-  }
-  const rows = students.map((s, idx) => ({
-    'Sl No.': idx + 1,
-    'ID': s.id,
-    'Batch': getBatchLabel(s.id),
-    'Name': s.name
-  }));
-  const ws = XLSX.utils.json_to_sheet(rows);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Students');
-  XLSX.writeFile(wb, 'Student_Database.xlsx');
-});
-
-// Add / Edit Single Student Modal
-const studentModal = document.getElementById('studentModal');
-const studentIdField = document.getElementById('studentIdField');
-const studentNameField = document.getElementById('studentNameField');
-const editStudentOriginalId = document.getElementById('editStudentOriginalId');
-const batchAutoPreview = document.getElementById('batchAutoPreview');
-
-function openStudentModal(existingId = null) {
-  if (existingId) {
-    const stu = students.find(s => normalizeId(s.id) === normalizeId(existingId));
-    if (!stu) return;
-    document.getElementById('studentModalTitle').textContent = 'Edit Student';
-    editStudentOriginalId.value = stu.id;
-    studentIdField.value = stu.id;
-    studentNameField.value = stu.name;
-  } else {
-    document.getElementById('studentModalTitle').textContent = 'Add Student';
-    editStudentOriginalId.value = '';
-    studentIdField.value = '';
-    studentNameField.value = '';
-  }
-  updateBatchPreview();
-  studentModal.classList.remove('hidden');
-  studentIdField.focus();
-}
-
-function updateBatchPreview() {
-  const val = normalizeId(studentIdField.value);
-  if (!val) {
-    batchAutoPreview.textContent = 'Batch tag will auto-detect (N2430** → ELL-48)';
-    return;
-  }
-  const tag = getBatchLabel(val);
-  batchAutoPreview.innerHTML = `Detected Batch: <strong>${tag}</strong>`;
-}
-
-studentIdField.addEventListener('input', updateBatchPreview);
-
-document.getElementById('addStudentBtn').addEventListener('click', () => openStudentModal(null));
-document.getElementById('closeStudentModalBtn').addEventListener('click', () => studentModal.classList.add('hidden'));
-document.getElementById('cancelStudentModalBtn').addEventListener('click', () => studentModal.classList.add('hidden'));
-
-document.getElementById('studentForm').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const newId = normalizeId(studentIdField.value);
-  const newName = studentNameField.value.trim();
-  const origId = normalizeId(editStudentOriginalId.value);
-
-  if (!newId || !newName) return;
-
-  if (origId) {
-    // Editing existing
-    const idx = students.findIndex(s => normalizeId(s.id) === origId);
-    if (idx >= 0) {
-      students[idx] = { id: newId, name: newName };
-    }
-    // Also update ID references inside assignment records if ID changed
-    if (origId !== newId) {
-      records.forEach(r => {
-        r.entries.forEach(entry => {
-          if (normalizeId(entry.studentId) === origId) {
-            entry.studentId = newId;
-          }
-        });
-      });
-      saveRecords();
-    }
-    showToast('Student updated');
-  } else {
-    // Adding new
-    if (students.some(s => normalizeId(s.id) === newId)) {
-      showToast('A student with this ID already exists!');
-      return;
-    }
-    students.push({ id: newId, name: newName });
-    showToast('Student added');
-  }
-
-  saveStudents();
-  studentModal.classList.add('hidden');
-});
-
-// ==========================================
-// SECTION 3: JSON Backup & Restore
-// ==========================================
-const backupModal = document.getElementById('backupModal');
-document.getElementById('backupMenuBtn').addEventListener('click', () => backupModal.classList.remove('hidden'));
-document.getElementById('closeBackupModalBtn').addEventListener('click', () => backupModal.classList.add('hidden'));
-
-document.getElementById('downloadJsonBackupBtn').addEventListener('click', () => {
-  const payload = {
-    app: 'SubmissionHub',
-    exportedAt: new Date().toISOString(),
-    students,
-    records
-  };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `SubmissionHub_Backup_${new Date().toISOString().slice(0, 10)}.json`;
-  a.click();
-  URL.revokeObjectURL(url);
-  showToast('JSON backup downloaded');
-});
-
-document.getElementById('restoreJsonInput').addEventListener('change', (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = (evt) => {
-    try {
-      const parsed = JSON.parse(evt.target.result);
-      if (Array.isArray(parsed.students)) students = parsed.students;
-      if (Array.isArray(parsed.records)) records = parsed.records;
-      saveStudents();
-      saveRecords();
-      backupModal.classList.add('hidden');
-      showToast('Backup restored successfully');
-    } catch (err) {
-      showToast('Invalid JSON backup file');
-    } finally {
-      e.target.value = '';
-    }
-  };
-  reader.readAsText(file);
-});
 
 function escapeHtml(str) {
-  return String(str)
+  return String(str || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 }
 
-// ==========================================
-// Service Worker Registration & Init
-// ==========================================
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
+/* ===== INIT ===== */
+document.addEventListener('DOMContentLoaded', () => {
+  if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+
+  try {
+    history.replaceState({ view: 'home' }, '');
+  } catch (e) {}
+
+  bindTabs();
+  bindAssignmentEvents();
+  bindStudentDatabaseEvents();
+  bindBackupEvents();
+  bindHistoryBackHandler();
+  renderAll();
+});
+
+function renderAll() {
+  document.getElementById('assignmentsBadge').textContent = state.assignments.length;
+  document.getElementById('studentsBadge').textContent = state.students.length;
+  renderAssignmentsList();
+  renderStudentTable();
+}
+
+/* ===== TABS ===== */
+function bindTabs() {
+  document.querySelectorAll('.main-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const target = tab.dataset.tab;
+      document.querySelectorAll('.main-tab').forEach((t) => t.classList.toggle('active', t === tab));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
+    });
   });
 }
 
-loadState();
-renderStudents();
-renderRecordsGrid();
+/* ===== BACK GESTURE / HARDWARE BACK BUTTON SUPPORT ===== */
+function pushModalHistory(modalName) {
+  try {
+    if (!history.state || history.state.modal !== modalName) {
+      history.pushState({ view: 'modal', modal: modalName }, '');
+    }
+  } catch (e) {}
+}
+
+function popModalHistoryIfActive(modalName) {
+  try {
+    if (history.state && history.state.modal === modalName) {
+      ignorePopCount += 1;
+      history.back();
+    }
+  } catch (e) {}
+}
+
+function bindHistoryBackHandler() {
+  window.addEventListener('popstate', () => {
+    if (ignorePopCount > 0) {
+      ignorePopCount -= 1;
+      return;
+    }
+
+    // 1. If Full-Screen Long Screenshot Mode is active, exit full-screen first
+    if (isFullScreen) {
+      setFullScreenMode(false);
+      pushModalHistory('entryModal');
+      return;
+    }
+
+    // 2. If autocomplete dropdown is open, dismiss it first
+    const dropdown = document.getElementById('matchDropdown');
+    if (dropdown && !dropdown.classList.contains('hidden')) {
+      dropdown.classList.add('hidden');
+      pushModalHistory('entryModal');
+      return;
+    }
+
+    // 3. If Assignment Data Entry modal is open, close it and return to Home
+    const entryModal = document.getElementById('entryModal');
+    if (entryModal && !entryModal.classList.contains('hidden')) {
+      closeEntryModal(true);
+      return;
+    }
+
+    // 4. Close Student or Backup modals cleanly
+    const studentModal = document.getElementById('studentModal');
+    if (studentModal && !studentModal.classList.contains('hidden')) {
+      studentModal.classList.add('hidden');
+      return;
+    }
+
+    const backupModal = document.getElementById('backupModal');
+    if (backupModal && !backupModal.classList.contains('hidden')) {
+      backupModal.classList.add('hidden');
+      return;
+    }
+  });
+}
+
+/* ===== FULL-SCREEN LONG SCREENSHOT TOGGLE ===== */
+function setFullScreenMode(enabled) {
+  isFullScreen = enabled;
+  const modal = document.getElementById('entryModal');
+  const btn = document.getElementById('toggleFullScreenBtn');
+
+  modal.classList.toggle('fullscreen-mode', enabled);
+  document.body.classList.toggle('fullscreen-ss-active', enabled);
+  btn.classList.toggle('active', enabled);
+  btn.textContent = enabled ? '🗗' : '⛶';
+  btn.title = enabled ? 'Exit Full-Screen View' : 'Full-Screen View (Long Screenshot Mode)';
+
+  if (enabled) {
+    document.getElementById('matchDropdown').classList.add('hidden');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    showToast('Full-screen mode: ready for scrolling screenshot');
+  }
+}
+
+/* ===== ASSIGNMENTS LIST & DATA ENTRY MODAL ===== */
+function bindAssignmentEvents() {
+  document.getElementById('assignmentSearch').addEventListener('input', renderAssignmentsList);
+
+  document.getElementById('newAssignmentFab').addEventListener('click', () => {
+    const newItem = {
+      id: uid(),
+      title: 'Untitled Assignment',
+      createdAt: formatDateNow(),
+      entries: []
+    };
+    state.assignments.unshift(newItem);
+    saveState();
+    renderAll();
+    openEntryModal(newItem.id, true);
+  });
+
+  document.getElementById('entryNoteTitle').addEventListener('input', (e) => {
+    const a = getActiveAssignment();
+    if (!a) return;
+    a.title = e.target.value;
+    saveState();
+    renderAssignmentsList();
+  });
+
+  // Full-screen toggle button
+  document.getElementById('toggleFullScreenBtn').addEventListener('click', () => {
+    setFullScreenMode(!isFullScreen);
+  });
+
+  // Close controls
+  document.getElementById('closeEntryModalBtn').addEventListener('click', () => closeEntryModal(false));
+  document.getElementById('doneEntryModalBtn').addEventListener('click', () => closeEntryModal(false));
+  document.getElementById('entryModalBackdrop').addEventListener('click', () => closeEntryModal(false));
+
+  // Dual ID + Name input & live database matching
+  const entryInput = document.getElementById('entryInput');
+  entryInput.addEventListener('input', () => {
+    selectedMatchStudent = null;
+    updateLiveMatchUI(entryInput.value);
+  });
+
+  entryInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleAddSubmission();
+    } else if (e.key === 'Escape') {
+      document.getElementById('matchDropdown').classList.add('hidden');
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.autocomplete-wrap')) {
+      document.getElementById('matchDropdown').classList.add('hidden');
+    }
+  });
+
+  document.getElementById('addEntryBtn').addEventListener('click', handleAddSubmission);
+
+  document.getElementById('toggleSortBtn').addEventListener('click', () => {
+    sortById = !sortById;
+    document.getElementById('toggleSortBtn').textContent = sortById ? 'Sort: Student ID' : 'Sort: Entry Order';
+    renderSubmissionTable();
+  });
+
+  document.getElementById('exportXlsxBtn').addEventListener('click', exportCurrentAssignmentXlsx);
+
+  document.getElementById('deleteNoteBtn').addEventListener('click', () => {
+    const a = getActiveAssignment();
+    if (!a) return;
+    if (!confirm(`Delete "${a.title || 'Untitled Assignment'}"?`)) return;
+    state.assignments = state.assignments.filter((item) => item.id !== a.id);
+    saveState();
+    closeEntryModal(false);
+    renderAll();
+    showToast('Assignment deleted.');
+  });
+}
+
+function getActiveAssignment() {
+  return state.assignments.find((a) => a.id === activeAssignmentId) || null;
+}
+
+function openEntryModal(assignmentId, focusTitle = false) {
+  activeAssignmentId = assignmentId;
+  const a = getActiveAssignment();
+  if (!a) return;
+
+  sortById = false;
+  selectedMatchStudent = null;
+  setFullScreenMode(false);
+  document.getElementById('toggleSortBtn').textContent = 'Sort: Entry Order';
+  document.getElementById('entryNoteTitle').value = a.title;
+  document.getElementById('entryInput').value = '';
+  document.getElementById('matchDropdown').classList.add('hidden');
+  resetMatchPreview();
+  renderSubmissionTable();
+
+  document.getElementById('entryModal').classList.remove('hidden');
+  pushModalHistory('entryModal');
+
+  setTimeout(() => {
+    if (focusTitle) {
+      const t = document.getElementById('entryNoteTitle');
+      t.focus();
+      t.select();
+    } else {
+      document.getElementById('entryInput').focus();
+    }
+  }, 50);
+}
+
+function closeEntryModal(viaPopstate = false) {
+  const modal = document.getElementById('entryModal');
+  if (modal.classList.contains('hidden')) return;
+
+  if (isFullScreen) {
+    setFullScreenMode(false);
+  }
+
+  const a = getActiveAssignment();
+  if (a && !a.title.trim()) {
+    a.title = 'Untitled Assignment';
+    saveState();
+  }
+
+  document.getElementById('matchDropdown').classList.add('hidden');
+  modal.classList.add('hidden');
+  activeAssignmentId = null;
+  renderAll();
+
+  if (!viaPopstate) {
+    popModalHistoryIfActive('entryModal');
+  }
+}
+
+function resetMatchPreview() {
+  const pill = document.getElementById('matchPreviewPill');
+  pill.className = 'match-preview';
+  pill.textContent = 'Type a Student ID or Name to match with local database...';
+}
+
+function findMatchingStudents(rawQuery) {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return [];
+  return state.students.filter((s) =>
+    s.id.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)
+  );
+}
+
+function updateLiveMatchUI(rawQuery) {
+  const q = rawQuery.trim();
+  const dropdown = document.getElementById('matchDropdown');
+  const pill = document.getElementById('matchPreviewPill');
+
+  if (!q) {
+    dropdown.classList.add('hidden');
+    resetMatchPreview();
+    return;
+  }
+
+  const matches = findMatchingStudents(q);
+  const exactMatch = state.students.find(
+    (s) => s.id.toLowerCase() === q.toLowerCase() || s.name.toLowerCase() === q.toLowerCase()
+  );
+
+  if (exactMatch) {
+    selectedMatchStudent = exactMatch;
+    pill.className = 'match-preview matched';
+    pill.innerHTML = `✅ Matched: <strong>${escapeHtml(exactMatch.name)}</strong> (${escapeHtml(exactMatch.id)} • ${escapeHtml(classifyBatch(exactMatch.id, exactMatch.batch))})`;
+  } else if (matches.length > 0) {
+    pill.className = 'match-preview matched';
+    pill.innerHTML = `🔍 ${matches.length} match${matches.length > 1 ? 'es' : ''} found — tap a suggestion below or press Add`;
+  } else {
+    pill.className = 'match-preview';
+    const looksLikeId = /^[A-Za-z0-9-]{4,12}$/.test(q) && /\d/.test(q);
+    pill.textContent = looksLikeId
+      ? `No database match for ID "${q.toUpperCase()}". Tapping Add will log it as Unlisted.`
+      : `No database match for "${q}". Tapping Add will log this custom name directly.`;
+  }
+
+  if (matches.length > 0) {
+    dropdown.innerHTML = matches.slice(0, 8).map((s) => {
+      const batch = classifyBatch(s.id, s.batch);
+      return `
+        <button type="button" class="match-option" data-stu-id="${escapeHtml(s.id)}">
+          <div class="match-option-main">
+            <span class="match-option-name">${escapeHtml(s.name)}</span>
+            <span class="match-option-id">${escapeHtml(s.id)}</span>
+          </div>
+          <span class="batch-badge ${batch === 'Others' ? 'others' : ''}">${escapeHtml(batch)}</span>
+        </button>
+      `;
+    }).join('');
+    dropdown.classList.remove('hidden');
+
+    dropdown.querySelectorAll('.match-option').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const stu = state.students.find((x) => x.id === btn.dataset.stuId);
+        if (stu) {
+          selectedMatchStudent = stu;
+          handleAddSubmission();
+        }
+      });
+    });
+  } else {
+    dropdown.classList.add('hidden');
+  }
+}
+
+function handleAddSubmission() {
+  const a = getActiveAssignment();
+  if (!a) return;
+
+  const inputEl = document.getElementById('entryInput');
+  const raw = inputEl.value.trim();
+  if (!raw && !selectedMatchStudent) {
+    showToast('Enter a Student ID or Name first.');
+    return;
+  }
+
+  let stu = selectedMatchStudent;
+  if (!stu) {
+    const matches = findMatchingStudents(raw);
+    stu = state.students.find(
+      (s) => s.id.toLowerCase() === raw.toLowerCase() || s.name.toLowerCase() === raw.toLowerCase()
+    ) || (matches.length === 1 ? matches[0] : null);
+  }
+
+  let entryId = '';
+  let entryName = '';
+  let entryBatch = 'Others';
+
+  if (stu) {
+    entryId = stu.id.toUpperCase();
+    entryName = stu.name;
+    entryBatch = classifyBatch(stu.id, stu.batch);
+  } else {
+    const looksLikeId = /^[A-Za-z0-9-]{4,12}$/.test(raw) && /\d/.test(raw);
+    if (looksLikeId) {
+      entryId = raw.toUpperCase();
+      entryName = 'Unlisted Student';
+      entryBatch = classifyBatch(entryId);
+    } else {
+      entryId = 'MANUAL';
+      entryName = raw;
+      entryBatch = 'Others';
+    }
+  }
+
+  const isDuplicate = a.entries.some((item) =>
+    entryId !== 'MANUAL'
+      ? item.studentId.toUpperCase() === entryId
+      : item.name.trim().toLowerCase() === entryName.trim().toLowerCase()
+  );
+
+  if (isDuplicate) {
+    showToast(`${entryName} (${entryId}) is already in this list!`);
+    document.getElementById('matchDropdown').classList.add('hidden');
+    return;
+  }
+
+  a.entries.push({
+    entryUid: uid(),
+    studentId: entryId,
+    name: entryName,
+    batch: entryBatch,
+    date: formatDateNow(),
+    time: formatTimeNow()
+  });
+
+  saveState();
+  selectedMatchStudent = null;
+  inputEl.value = '';
+  document.getElementById('matchDropdown').classList.add('hidden');
+  resetMatchPreview();
+  renderSubmissionTable();
+  inputEl.focus();
+  showToast(`Added ${entryName}`);
+}
+
+function renderSubmissionTable() {
+  const a = getActiveAssignment();
+  if (!a) return;
+
+  document.getElementById('totalSubmittedCount').textContent = a.entries.length;
+  const tbody = document.getElementById('submissionTableBody');
+
+  if (!a.entries.length) {
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="6" class="muted" style="text-align:center; padding: 20px;">
+          No submissions logged yet. Type a Student ID or Name above to add.
+        </td>
+      </tr>
+    `;
+    return;
+  }
+
+  const list = sortById
+    ? [...a.entries].sort((x, y) => x.studentId.localeCompare(y.studentId))
+    : a.entries;
+
+  tbody.innerHTML = list.map((item, idx) => {
+    const batchClass = item.batch === 'Others' ? 'batch-badge others' : 'batch-badge';
+    return `
+      <tr>
+        <td>${idx + 1}</td>
+        <td>
+          <div class="id-stack">
+            <span class="id-text">${escapeHtml(item.studentId)}</span>
+            <span class="${batchClass}">${escapeHtml(item.batch)}</span>
+          </div>
+        </td>
+        <td class="name-cell">${escapeHtml(item.name)}</td>
+        <td>${escapeHtml(item.date)}</td>
+        <td>${escapeHtml(item.time)}</td>
+        <td class="action-col">
+          <button class="row-del-btn" title="Remove entry" onclick="removeSubmissionEntry('${escapeHtml(item.entryUid)}')">✕</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+window.removeSubmissionEntry = function(entryUid) {
+  const a = getActiveAssignment();
+  if (!a) return;
+  a.entries = a.entries.filter((e) => e.entryUid !== entryUid);
+  saveState();
+  renderSubmissionTable();
+};
+
+function renderAssignmentsList() {
+  const q = document.getElementById('assignmentSearch').value.trim().toLowerCase();
+  const container = document.getElementById('assignmentsList');
+  const empty = document.getElementById('assignmentsEmpty');
+
+  const filtered = state.assignments.filter((a) => {
+    if (!q) return true;
+    if ((a.title || '').toLowerCase().includes(q)) return true;
+    return a.entries.some((e) =>
+      e.studentId.toLowerCase().includes(q) || e.name.toLowerCase().includes(q)
+    );
+  });
+
+  if (!filtered.length) {
+    container.innerHTML = '';
+    empty.classList.remove('hidden');
+    return;
+  }
+
+  empty.classList.add('hidden');
+  container.innerHTML = filtered.map((a) => `
+    <div class="assignment-card" onclick="openEntryModal('${escapeHtml(a.id)}')">
+      <div class="assignment-card-top">
+        <h3>${escapeHtml(a.title || 'Untitled Assignment')}</h3>
+        <span class="count-pill">${a.entries.length} Submitted</span>
+      </div>
+      <div class="assignment-card-meta">
+        <span>Created: ${escapeHtml(a.createdAt || '')}</span>
+        <span>Tap to open →</span>
+      </div>
+    </div>
+  `).join('');
+}
+
+function exportCurrentAssignmentXlsx() {
+  const a = getActiveAssignment();
+  if (!a || !a.entries.length) {
+    showToast('No entries to export.');
+    return;
+  }
+  if (!window.XLSX) {
+    showToast('Excel exporter still loading. Connect online once.');
+    return;
+  }
+
+  const rows = a.entries.map((e, i) => ({
+    'SL.': i + 1,
+    'Student ID': e.studentId,
+    'Batch': e.batch,
+    'Name': e.name,
+    'Submitted Date': e.date,
+    'Time': e.time
+  }));
+
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Submissions');
+  const safeName = (a.title || 'Assignment').replace(/[^a-z0-9]+/gi, '_');
+  XLSX.writeFile(wb, `${safeName}_Submissions.xlsx`);
+  showToast('Exported XLSX!');
+}
+
+/* ===== STUDENT DATABASE ===== */
+function bindStudentDatabaseEvents() {
+  document.getElementById('studentSearch').addEventListener('input', renderStudentTable);
+
+  document.getElementById('addStudentBtn').addEventListener('click', () => {
+    document.getElementById('studentForm').reset();
+    document.getElementById('studentModal').classList.remove('hidden');
+    pushModalHistory('studentModal');
+  });
+
+  document.getElementById('studentForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const id = document.getElementById('stuIdInput').value.trim().toUpperCase();
+    const name = document.getElementById('stuNameInput').value.trim();
+    const batch = classifyBatch(id, document.getElementById('stuBatchInput').value);
+
+    if (!id || !name) return;
+    const existing = state.students.find((s) => s.id.toUpperCase() === id);
+    if (existing) {
+      existing.name = name;
+      existing.batch = batch;
+    } else {
+      state.students.push({ id, name, batch });
+    }
+
+    saveState();
+    renderAll();
+    document.getElementById('studentModal').classList.add('hidden');
+    popModalHistoryIfActive('studentModal');
+    showToast(`Saved ${name} (${id})`);
+  });
+
+  document.getElementById('excelRosterInput').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (!window.XLSX) {
+      showToast('SheetJS not loaded yet.');
+      return;
+    }
+
+    try {
+      const data = await file.arrayBuffer();
+      const wb = XLSX.read(data);
+      const sheet = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+
+      let count = 0;
+      rows.forEach((r) => {
+        const keys = Object.keys(r);
+        const idKey = keys.find((k) => /id|roll|matric/i.test(k)) || keys[0];
+        const nameKey = keys.find((k) => /name|student/i.test(k)) || keys[1];
+        const batchKey = keys.find((k) => /batch|section|group/i.test(k));
+
+        const id = String(r[idKey] || '').trim().toUpperCase();
+        const name = String(r[nameKey] || '').trim();
+        if (!id || !name || id === 'STUDENT ID') return;
+
+        const batch = classifyBatch(id, batchKey ? String(r[batchKey] || '') : '');
+        const existing = state.students.find((s) => s.id.toUpperCase() === id);
+        if (existing) {
+          existing.name = name;
+          existing.batch = batch;
+        } else {
+          state.students.push({ id, name, batch });
+        }
+        count++;
+      });
+
+      saveState();
+      renderAll();
+      showToast(`Imported ${count} students!`);
+    } catch (err) {
+      showToast('Could not read Excel file.');
+    }
+    e.target.value = '';
+  });
+
+  document.querySelectorAll('[data-close-modal]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const mId = el.dataset.closeModal;
+      document.getElementById(mId).classList.add('hidden');
+      popModalHistoryIfActive(mId);
+    });
+  });
+}
+
+function renderStudentTable() {
+  const q = document.getElementById('studentSearch').value.trim().toLowerCase();
+  const tbody = document.getElementById('studentTableBody');
+
+  const filtered = state.students.filter((s) =>
+    !q ||
+    s.id.toLowerCase().includes(q) ||
+    s.name.toLowerCase().includes(q) ||
+    (s.batch || '').toLowerCase().includes(q)
+  );
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="4" class="muted" style="text-align:center; padding:16px;">No matching students found.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered.map((s) => {
+    const batch = classifyBatch(s.id, s.batch);
+    return `
+      <tr>
+        <td><strong>${escapeHtml(s.id)}</strong></td>
+        <td>${escapeHtml(s.name)}</td>
+        <td><span class="batch-badge ${batch === 'Others' ? 'others' : ''}">${escapeHtml(batch)}</span></td>
+        <td><button class="row-del-btn" onclick="deleteStudent('${escapeHtml(s.id)}')">✕</button></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+window.deleteStudent = function(id) {
+  if (!confirm(`Remove ${id} from Student Database?`)) return;
+  state.students = state.students.filter((s) => s.id !== id);
+  saveState();
+  renderAll();
+};
+
+/* ===== BACKUP & RESTORE ===== */
+function bindBackupEvents() {
+  document.getElementById('backupBtn').addEventListener('click', () => {
+    document.getElementById('backupModal').classList.remove('hidden');
+    pushModalHistory('backupModal');
+  });
+
+  document.getElementById('exportJsonBtn').addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Submission_Hub_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('JSON backup exported!');
+  });
+
+  document.getElementById('importJsonInput').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const imported = JSON.parse(ev.target.result);
+        if (Array.isArray(imported.students)) state.students = imported.students;
+        if (Array.isArray(imported.assignments)) state.assignments = imported.assignments;
+        saveState();
+        renderAll();
+        document.getElementById('backupModal').classList.add('hidden');
+        popModalHistoryIfActive('backupModal');
+        showToast('Backup restored!');
+      } catch (err) {
+        showToast('Invalid JSON backup.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  });
+}

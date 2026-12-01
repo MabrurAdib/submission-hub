@@ -1,7 +1,7 @@
 {
   "name": "Submission Hub",
   "short_name": "Submission Hub",
-  "description": "Offline-first student assignment submission tracker with ID & Name search and XLSX export.",
+  "description": "Offline-first student assignment submission tracker with ID & Name search, long-screenshot view, and XLSX export.",
   "start_url": "./index.html",
   "display": "standalone",
   "background_color": "#0b1120",
