@@ -1,4 +1,4 @@
-const CACHE_NAME = 'submission-hub-cache-v3';
+const CACHE_NAME = 'submission-hub-cache-v3-1';
 const ASSETS = [
   './',
   './index.html',
